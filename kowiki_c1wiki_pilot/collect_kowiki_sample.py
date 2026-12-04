@@ -13,13 +13,16 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
+# 분석 대상은 한국어 위키백과 전체가 아닌 첫 번째 분할 덤프입니다.
 BASE_URL = "https://dumps.wikimedia.org/kowiki/latest"
 DUMP_NAME = "kowiki-latest-pages-articles1.xml-p1p82407.bz2"
 DUMP_URL = f"{BASE_URL}/{DUMP_NAME}"
 MD5_URL = f"{BASE_URL}/kowiki-latest-md5sums.txt"
+# 본문에 적힌 분류 링크를 찾습니다. 위키 문법 전체를 해석하지는 않습니다.
 CATEGORY_RE = re.compile(r"\[\[\s*(?:분류|category)\s*:\s*([^\]|#]+)", re.IGNORECASE)
 
 
+# Wikimedia XML의 namespace 접두어를 제외하고 요소 이름만 비교합니다.
 def local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -50,6 +53,7 @@ def md5_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# 공식 MD5 목록의 날짜형 파일명과 latest 파일명을 같은 이름으로 맞춰 비교합니다.
 def expected_md5(text: str, filename: str) -> str | None:
     suffix = filename.replace("kowiki-latest", "", 1)
     for line in text.splitlines():
@@ -63,6 +67,7 @@ def expected_md5(text: str, filename: str) -> str | None:
     return None
 
 
+# 한 문서에 같은 분류 링크가 반복되어도 해당 분류의 페이지 수는 1만 증가합니다.
 def page_categories(wikitext: str) -> set[str]:
     return {match.strip() for match in CATEGORY_RE.findall(wikitext) if match.strip()}
 
@@ -87,6 +92,7 @@ def main() -> None:
     if not dump_path.is_file():
         raise SystemExit(f"Dump file not found: {dump_path}")
 
+    print(f"Step 2/5: dump ready ({dump_path.stat().st_size:,} bytes); checking MD5...", flush=True)
     md5_path = download_dir / "kowiki-latest-md5sums.txt"
     if not md5_path.exists():
         download(MD5_URL, md5_path)
@@ -102,6 +108,7 @@ def main() -> None:
     pages_scanned = 0
     root = None
 
+    # 압축 XML을 페이지 단위로 순회해 덤프 전체를 메모리에 올리지 않습니다.
     with bz2.open(dump_path, "rb") as compressed:
         for event, element in ET.iterparse(compressed, events=("start", "end")):
             if root is None and event == "start":
@@ -109,6 +116,7 @@ def main() -> None:
             if event != "end" or local_name(element.tag) != "page":
                 continue
 
+            # ns=0은 일반 문서입니다. 리다이렉트는 분류 집계 대상에서 제외합니다.
             if child_text(element, "ns") == "0":
                 is_redirect = any(local_name(child.tag) == "redirect" for child in element)
                 if not is_redirect:
@@ -126,17 +134,20 @@ def main() -> None:
                             pages_scanned += 1
                             if pages_scanned % 5000 == 0:
                                 print(f"  scanned {pages_scanned:,} pages; found {len(category_pages):,} categories so far", flush=True)
+                            # 한 페이지에는 서로 다른 분류가 여러 개 붙을 수 있습니다.
                             categories = page_categories(wikitext)
                             if categories:
                                 pages_with_categories += 1
                                 category_pages.update(categories)
 
+            # 처리한 XML 요소를 비워 큰 덤프에서도 메모리 사용을 제한합니다.
             element.clear()
             if root is not None:
                 root.clear()
 
     print(f"Step 4/5: XML scan complete ({pages_scanned:,} pages; {len(category_pages):,} unique categories); writing CSV...", flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    # UTF-8 BOM을 써서 Windows Excel에서 한글 분류명이 깨지지 않게 합니다.
     with args.output.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["wikipedia_category", "page_count"])
